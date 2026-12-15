@@ -1,0 +1,170 @@
+rules_version = '2';
+// Lenger — Firestore güvenlik kuralları.
+// Firebase konsolu → Firestore Database → Kurallar sekmesine yapıştırıp "Yayınla"ya bas.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function chatDoc(id) { return get(/databases/$(database)/documents/chats/$(id)).data; }
+    // Profildeki gerçek adım: gönderen adı taklit edilemesin ('' de olur: profil henüz yüklenmemiş olabilir)
+    function myName() { return get(/databases/$(database)/documents/users/$(me())).data.name; }
+    function okName(n) { return n == '' || n == myName(); }
+    // Engelleme: blocks/{engelleyen}_{engellenen}
+    function blocks(a, b) { return exists(/databases/$(database)/documents/blocks/$(a + '_' + b)); }
+    function noBlock(o) { return !blocks(o, me()) && !blocks(me(), o); }
+    function otherIn(m) { return m[0] == me() ? m[1] : m[0]; }
+    // Birebir sohbette taraflardan biri diğerini engellediyse mesaj yazılamaz (gruplar etkilenmez)
+    function canTalk(d) { return d.type != 'direct' || noBlock(otherIn(d.members)); }
+    // Kaybolan mesajlar: süresi dolmuş kayıt
+    function expired(d) { return d.get('exp', null) is number && d.exp < request.time.toMillis(); }
+    // Durumları yalnızca sahibi ve onunla birebir sohbeti olanlar görebilir (sahibinin engelledikleri hariç)
+    function canSee(owner) {
+      return signedIn() && (me() == owner
+        || (!blocks(owner, me())
+            && (exists(/databases/$(database)/documents/chats/$(owner + '_' + me()))
+                || exists(/databases/$(database)/documents/chats/$(me() + '_' + owner)))));
+    }
+
+    // Engellenenler: yalnızca engelleyen görebilir ve değiştirebilir
+    match /blocks/{id} {
+      allow get: if signedIn() && (resource == null || resource.data.by == me());
+      allow list: if signedIn() && resource.data.by == me();
+      allow create: if signedIn() && request.resource.data.by == me() && request.resource.data.target is string
+        && request.resource.data.target != me() && id == me() + '_' + request.resource.data.target;
+      allow delete: if signedIn() && resource.data.by == me();
+    }
+
+    // Uygulama ayarları (örn. aramalar için TURN sunucusu): yalnızca Firebase konsolundan yazılır
+    match /config/{id} { allow get: if signedIn(); }
+
+    match /users/{userId} {
+      allow read: if signedIn();
+      // E-posta herkese açık profilde tutulmaz (giriş bilgisi Firebase Auth'ta durur)
+      allow create: if signedIn() && me() == userId && request.resource.data.uid == userId
+        && !('email' in request.resource.data);
+      allow update: if signedIn() && me() == userId
+        && request.resource.data.username == resource.data.username
+        && request.resource.data.uid == resource.data.uid
+        && (!('email' in request.resource.data) || request.resource.data.email == resource.data.get('email', null));
+    }
+
+    match /usernames/{name} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.uid == me();
+      allow delete: if signedIn() && resource.data.uid == me();
+    }
+
+    match /chats/{chatId} {
+      function isMember(data) { return me() in data.members; }
+      function isAdmin(data) { return me() in data.get('admins', []); }
+      function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+      // reads / delivered / typing haritalarında yalnızca kendi alanını değiştirebilirsin
+      function onlyMine(f) {
+        return request.resource.data.get(f, {}).diff(resource.data.get(f, {})).affectedKeys().hasOnly([me()]);
+      }
+      function ownMaps() { return onlyMine('reads') && onlyMine('delivered') && onlyMine('typing'); }
+      // Son mesaj yalnızca kendi mesajınla güncellenebilir; gönderen adı gerçek adın (ya da değişmemiş) olmalı
+      function okLast() {
+        return !('lastMessage' in changed())
+          || (request.resource.data.lastMessage.senderId == me()
+              && (request.resource.data.lastMessage.get('senderName', '') == resource.data.get('lastMessage', {}).get('senderName', '')
+                  || okName(request.resource.data.lastMessage.get('senderName', ''))));
+      }
+
+      // Var olmayan birebir sohbet okunabilsin (oluşturmadan önce kontrol için).
+      allow get: if signedIn() && (resource == null || isMember(resource.data));
+      allow list: if signedIn() && isMember(resource.data);
+      allow create: if signedIn() && isMember(request.resource.data)
+        && ((request.resource.data.type == 'group'
+             && request.resource.data.admins == [me()] && request.resource.data.createdBy == me())
+            || (request.resource.data.type == 'direct' && request.resource.data.members.size() == 2
+                && noBlock(otherIn(request.resource.data.members))
+                && (chatId == request.resource.data.members[0] + '_' + request.resource.data.members[1]
+                    || chatId == request.resource.data.members[1] + '_' + request.resource.data.members[0])));
+      allow update: if signedIn() && isMember(resource.data) && (
+        // her üye: okundu / iletildi / yazıyor bilgisi ve kendi gönderdiği son mesaj
+        (changed().hasOnly(['lastMessage', 'updatedAt', 'reads', 'delivered', 'typing']) && ownMaps() && okLast()
+          && (!('updatedAt' in changed()) || canTalk(resource.data)))
+        // kaybolan mesaj süresi: birebirde iki taraf, grupta yönetici
+        || (changed().hasOnly(['ttl']) && request.resource.data.ttl in [0, 86400, 604800, 7776000]
+            && (resource.data.type == 'direct' || isAdmin(resource.data)))
+        // grup yöneticisi: ad, üyeler, yöneticiler
+        || (resource.data.type == 'group' && isAdmin(resource.data)
+            && changed().hasOnly(['name', 'members', 'admins', 'names', 'lastMessage', 'updatedAt', 'reads', 'delivered', 'typing'])
+            && ownMaps() && okLast())
+        // gruptan ayrılma: yalnızca kendini çıkarabilirsin
+        || (resource.data.type == 'group' && changed().hasOnly(['members', 'admins'])
+            && request.resource.data.members.toSet() == resource.data.members.toSet().difference([me()].toSet())
+            && request.resource.data.get('admins', []).toSet() == resource.data.get('admins', []).toSet().difference([me()].toSet()))
+      );
+
+      match /messages/{messageId} {
+        allow read: if signedIn() && me() in chatDoc(chatId).members;
+        allow create: if signedIn() && request.resource.data.senderId == me() && me() in chatDoc(chatId).members
+          && canTalk(chatDoc(chatId))
+          && okName(request.resource.data.get('senderName', ''));
+        allow delete: if signedIn() && expired(resource.data) && me() in chatDoc(chatId).members;
+        // Gönderen kendi mesajını düzenleyebilir / silebilir; sohbet üyeleri yalnızca kendi tepkilerini değiştirebilir.
+        allow update: if signedIn() && (
+          (resource.data.senderId == me() && request.resource.data.senderId == me()
+            && request.resource.data.get('senderName', '') == resource.data.get('senderName', ''))
+          || (me() in chatDoc(chatId).members
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions'])
+              && request.resource.data.get('reactions', {}).diff(resource.data.get('reactions', {})).affectedKeys().hasOnly([me()]))
+        );
+      }
+
+      // Tam kalite fotoğraf / video parçaları
+      match /parts/{partId} {
+        allow read: if signedIn() && me() in chatDoc(chatId).members;
+        allow create: if signedIn() && request.resource.data.senderId == me() && me() in chatDoc(chatId).members;
+        allow delete: if signedIn() && (resource.data.senderId == me()
+          || (expired(resource.data) && me() in chatDoc(chatId).members));
+      }
+    }
+
+    // Durumlar (24 saatlik hikâyeler)
+    match /statuses/{owner} {
+      match /items/{id} {
+        allow read: if canSee(owner);
+        allow create: if signedIn() && me() == owner && request.resource.data.uid == owner
+          && okName(request.resource.data.get('name', ''));
+        allow delete: if signedIn() && me() == owner;
+        match /views/{viewer} {
+          allow read: if signedIn() && (me() == owner || me() == viewer);
+          allow create, update: if signedIn() && me() == viewer && viewer != owner && canSee(owner)
+            && okName(request.resource.data.get('name', ''));
+          allow delete: if signedIn() && me() == owner;
+        }
+      }
+      match /parts/{pid} {
+        allow read: if canSee(owner);
+        allow create: if signedIn() && me() == owner && request.resource.data.senderId == me();
+        allow delete: if signedIn() && me() == owner;
+      }
+    }
+
+    // Sesli / görüntülü arama: yalnızca arayan ve aranan görebilir.
+    // Yalnızca birebir sohbetin olan kişiyi arayabilirsin.
+    match /calls/{callId} {
+      function party(d) { return me() == d.caller || me() == d.callee; }
+      allow get, list: if signedIn() && party(resource.data);
+      allow create: if signedIn() && request.resource.data.caller == me()
+        && request.resource.data.callee is string && request.resource.data.callee != me()
+        && request.resource.data.chatId is string
+        && chatDoc(request.resource.data.chatId).type == 'direct'
+        && me() in chatDoc(request.resource.data.chatId).members
+        && request.resource.data.callee in chatDoc(request.resource.data.chatId).members
+        && noBlock(request.resource.data.callee)
+        && okName(request.resource.data.get('callerName', ''));
+      allow update: if signedIn() && party(resource.data)
+        && request.resource.data.caller == resource.data.caller
+        && request.resource.data.callee == resource.data.callee
+        && request.resource.data.get('callerName', '') == resource.data.get('callerName', '');
+      match /{side}/{cid} {
+        function call() { return get(/databases/$(database)/documents/calls/$(callId)).data; }
+        allow read, create: if signedIn() && (me() == call().caller || me() == call().callee);
+      }
+    }
+  }
+}

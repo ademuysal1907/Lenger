@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Lenger</string>
+    <string name="title_activity_main">Lenger</string>
+    <string name="package_name">com.lenger.app</string>
+    <string name="custom_url_scheme">com.lenger.app</string>
+</resources>

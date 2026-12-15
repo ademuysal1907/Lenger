@@ -1,0 +1,9 @@
+{
+  "appId": "com.lenger.app",
+  "appName": "Lenger",
+  "webDir": "www",
+  "android": { "allowMixedContent": false, "backgroundColor": "#0a1222" },
+  "plugins": {
+    "LocalNotifications": { "smallIcon": "ic_stat_lenger", "iconColor": "#2FB866" }
+  }
+}

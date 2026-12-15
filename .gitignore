@@ -1,0 +1,5 @@
+node_modules/
+cikti/
+*.keystore
+*.jks
+local.properties
